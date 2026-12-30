@@ -1,0 +1,4 @@
+/unify-cli
+/unify-cli.exe
+.env
+coverage.out
