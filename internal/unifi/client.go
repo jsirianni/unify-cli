@@ -29,19 +29,29 @@ type Client struct {
 
 var identifier = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
 
+type HTTPError struct {
+	Status       int
+	Method, Path string
+}
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("%s %s: HTTP %d", e.Method, e.Path, e.Status) }
+
+var ErrAuth = errors.New("login failed")
+var ErrConfig = errors.New("invalid configuration")
+
 func Login(ctx context.Context, cfg Config) (*Client, error) {
 	u, err := url.Parse(cfg.URL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("UNIFI_URL must be an HTTPS origin such as https://gateway.example.com")
+		return nil, fmt.Errorf("%w: UNIFI_URL must be an HTTPS origin such as https://gateway.example.com", ErrConfig)
 	}
 	if cfg.Username == "" || cfg.Password == "" {
-		return nil, errors.New("set UNIFI_USERNAME and UNIFI_PASSWORD")
+		return nil, fmt.Errorf("%w: set UNIFI_USERNAME and UNIFI_PASSWORD", ErrConfig)
 	}
 	if cfg.Site == "" {
 		cfg.Site = "default"
 	}
 	if !identifier.MatchString(cfg.Site) {
-		return nil, errors.New("invalid site name")
+		return nil, fmt.Errorf("%w: invalid site name", ErrConfig)
 	}
 	jar, _ := cookiejar.New(nil)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -59,7 +69,7 @@ func Login(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("login: %w", err)
 	}
 	if len(jar.Cookies(&url.URL{Scheme: "https", Host: u.Host, Path: prefix + "/api/s/" + cfg.Site})) == 0 {
-		return nil, errors.New("login returned no session cookie")
+		return nil, fmt.Errorf("%w: no session cookie", ErrAuth)
 	}
 	return c, nil
 }
@@ -90,7 +100,7 @@ func (c *Client) request(ctx context.Context, method, endpoint string, payload a
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%s %s: HTTP %d", method, req.URL.Path, resp.StatusCode)
+		return nil, &HTTPError{resp.StatusCode, method, req.URL.Path}
 	}
 	if token := resp.Header.Get("X-CSRF-Token"); token != "" {
 		c.csrf = token
@@ -117,6 +127,9 @@ func (c *Client) request(ctx context.Context, method, endpoint string, payload a
 		return nil, errors.New("missing UniFi response metadata")
 	}
 	if envelope.Meta.RC != "ok" {
+		if login {
+			return nil, ErrAuth
+		}
 		return nil, fmt.Errorf("controller rejected %s %s: %q", method, req.URL.Path, envelope.Meta.Msg)
 	}
 	if len(envelope.Data) == 0 && method != "GET" {

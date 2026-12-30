@@ -13,6 +13,9 @@ See the [PowerShell setup](../README.md#quick-start). The password is plain
 text in the process environment. Clear it when finished. Cloud login and
 interactive MFA are unsupported.
 
+See the [automation guide](automation.md) for apply, bulk JSON input, dry runs,
+filters, schema, authentication checks and the Codex skill.
+
 Global options go **before** the resource name.
 
 ```powershell
@@ -24,6 +27,8 @@ Global options go **before** the resource name.
 
 | Option | Behavior |
 | --- | --- |
+| `--output FORMAT` | JSON by default. Use table for human-readable output. |
+| `--profile NAME` | Select a named set of environment variables. |
 | `--site NAME` | Site short name from the controller URL, default `default`. Use letters, digits, underscores or hyphens. |
 | `--standalone` | Use a standalone Network application, often on port 8443. The default is UniFi OS. |
 | `--insecure` | Disable server certificate verification for this invocation. This exposes credentials to interception. Prefer a trusted certificate and matching hostname. |
@@ -74,7 +79,7 @@ Avoid simultaneous edits to the same rule because a concurrent change can be los
 ## Output and troubleshooting
 
 Successful commands print JSON to stdout. List returns an array, get returns
-one object, and writes return the controller's data or `[]` for an empty response.
+one object, and ordinary CRUD writes return the controller's data or `[]` for an empty response.
 For example, to view enabled rules in PowerShell:
 
 ```powershell
@@ -82,6 +87,6 @@ $rules = .\unify-cli.exe port-forward list | ConvertFrom-Json
 $rules | Where-Object enabled | Select-Object _id, name, dst_port, fwd, fwd_port
 ```
 
-Failures write to stderr and exit with code 1. Check local credentials for
+Failures write JSON to stderr with a [nonzero exit code](automation.md#process-contract). Check local credentials for
 401, permissions for 403, and the site and controller mode for 404.
 After a timeout, list rules before retrying a write to avoid duplicates.

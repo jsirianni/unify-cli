@@ -2,3 +2,4 @@
 /unify-cli.exe
 .env
 coverage.out
+/dist/

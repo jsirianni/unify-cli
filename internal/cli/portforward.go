@@ -15,23 +15,35 @@ import (
 )
 
 const forwardHelp = `Actions:
-  list
+  list [filters] [--fields _id,name]
   get --id ID
   create --name NAME --port PORT --to IPv4 --to-port PORT [options]
+  apply --name NAME --port PORT --to IPv4 --to-port PORT [options] | --file PATH
   update --id ID [options]
   enable | disable --id ID
   delete --id ID --yes
-Use port-forward <action> --help for options. New rules default to disabled.`
+All mutations support --dry-run. Use port-forward <action> --help for options. New rules default to disabled.`
 
 type forwardOp struct {
 	action, id string
 	changes    unifi.Rule
+	dry        bool
+	fields     []string
+	file       string
+	batch      []unifi.Rule
 }
 
 func (op forwardOp) run(ctx context.Context, api unifi.PortForwards) (any, error) {
+	if op.dry || op.action == "apply" {
+		return op.plan(ctx, api)
+	}
 	switch op.action {
 	case "list":
-		return api.List(ctx)
+		rules, err := api.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return op.selectRules(rules), nil
 	case "get":
 		return api.Get(ctx, op.id)
 	case "create":
@@ -43,6 +55,55 @@ func (op forwardOp) run(ctx context.Context, api unifi.PortForwards) (any, error
 	}
 }
 
+const (
+	defaultProtocol = "tcp"
+	defaultSource   = "any"
+	defaultWAN      = "wan"
+)
+
+var actions = []string{"list", "get", "create", "update", "enable", "disable", "delete", "apply"}
+
+func mutating(action string) bool { return action != "list" && action != "get" }
+
+type forwardFlags struct {
+	yes, enabled, log                                     bool
+	name, port, to, target, protocol, source, wan, fields string
+}
+
+func (f *forwardFlags) register(op *forwardOp, w io.Writer) (*flag.FlagSet, error) {
+	fs := flag.NewFlagSet("port-forward "+op.action, flag.ContinueOnError)
+	fs.SetOutput(w)
+	switch op.action {
+	case "get", "delete", "enable", "disable", "update":
+		fs.StringVar(&op.id, "id", "", "rule _id")
+	case "apply":
+		fs.StringVar(&op.file, "file", "", "JSON array of desired rules")
+	case "list":
+		fs.StringVar(&f.fields, "fields", "", "comma-separated controller fields")
+	case "create":
+	default:
+		return nil, fmt.Errorf("unknown port-forward action %q", op.action)
+	}
+	if mutating(op.action) {
+		fs.BoolVar(&op.dry, "dry-run", false, "preview without writing rules")
+	}
+	if op.action == "delete" {
+		fs.BoolVar(&f.yes, "yes", false, "confirm deletion")
+	}
+	if op.action == "create" || op.action == "update" || op.action == "list" || op.action == "apply" {
+		fs.StringVar(&f.name, "name", "", "rule name")
+		fs.StringVar(&f.port, "port", "", "external port")
+		fs.StringVar(&f.to, "to", "", "destination IPv4 address")
+		fs.StringVar(&f.target, "to-port", "", "internal port")
+		fs.StringVar(&f.protocol, "protocol", defaultProtocol, "tcp, udp or tcp_udp")
+		fs.StringVar(&f.source, "source", defaultSource, "any, IPv4 address or IPv4 CIDR")
+		fs.StringVar(&f.wan, "interface", defaultWAN, "wan, wan2 or both")
+		fs.BoolVar(&f.log, "log", false, "log matching packets")
+		fs.BoolVar(&f.enabled, "enabled", false, "rule enabled state")
+	}
+	return fs, nil
+}
+
 func parseForward(args []string, w io.Writer) (forwardOp, error) {
 	op := forwardOp{changes: unifi.Rule{}}
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
@@ -50,62 +111,58 @@ func parseForward(args []string, w io.Writer) (forwardOp, error) {
 		return op, flag.ErrHelp
 	}
 	op.action = args[0]
-	fs := flag.NewFlagSet("port-forward "+op.action, flag.ContinueOnError)
-	fs.SetOutput(w)
-	var yes, enabled, log bool
-	var name, port, to, target, protocol, source, wan string
-	switch op.action {
-	case "get", "delete", "enable", "disable", "update":
-		fs.StringVar(&op.id, "id", "", "rule _id")
-	case "list", "create":
-	default:
-		return op, fmt.Errorf("unknown port-forward action %q", op.action)
-	}
-	if op.action == "delete" {
-		fs.BoolVar(&yes, "yes", false, "confirm deletion")
+	var f forwardFlags
+	fs, err := f.register(&op, w)
+	if err != nil {
+		return op, err
 	}
 	create := op.action == "create"
-	if create || op.action == "update" {
-		fs.StringVar(&name, "name", "", "rule name")
-		fs.StringVar(&port, "port", "", "external port")
-		fs.StringVar(&to, "to", "", "destination IPv4 address")
-		fs.StringVar(&target, "to-port", "", "internal port")
-		fs.StringVar(&protocol, "protocol", "tcp", "tcp, udp or tcp_udp")
-		fs.StringVar(&source, "source", "any", "any, IPv4 address or IPv4 CIDR")
-		fs.StringVar(&wan, "interface", "wan", "wan, wan2 or both")
-		fs.BoolVar(&log, "log", false, "log matching packets")
-		fs.BoolVar(&enabled, "enabled", false, "enable the rule")
-	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return op, err
 	}
 	if fs.NArg() > 0 {
 		return op, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	if fs.Lookup("id") != nil && strings.TrimSpace(op.id) == "" {
+	if fs.Lookup("id") != nil && !unifi.ValidID(op.id) {
 		return op, errors.New("--id is required")
 	}
-	if op.action == "delete" && !yes {
+	if op.action == "delete" && !f.yes && !op.dry {
 		return op, errors.New("deletion requires --yes")
 	}
 	if op.action == "enable" || op.action == "disable" {
 		op.changes["enabled"] = json.RawMessage(strconv.FormatBool(op.action == "enable"))
 	}
-	if !create && op.action != "update" {
+	if fs.Lookup("name") == nil {
 		return op, nil
 	}
 
 	// On updates even explicit false must be distinguished from an omitted flag.
 	seen := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	if seen["file"] {
+		if op.file == "" || fs.NFlag() > 1 && (!seen["dry-run"] || fs.NFlag() > 2) {
+			return op, errors.New("--file only accepts --dry-run alongside it")
+		}
+		var err error
+		op.batch, err = readBatch(op.file)
+		return op, err
+	}
+	if seen["fields"] {
+		op.fields = strings.Split(f.fields, ",")
+		for _, k := range op.fields {
+			if !unifi.ValidID(k) {
+				return op, errors.New("invalid --fields")
+			}
+		}
+	}
 	for _, field := range []struct {
 		flag, key string
 		value     any
 	}{
-		{"name", "name", name}, {"port", "dst_port", port}, {"to", "fwd", to}, {"to-port", "fwd_port", target},
-		{"protocol", "proto", protocol}, {"source", "src", source}, {"interface", "pfwd_interface", wan}, {"log", "log", log}, {"enabled", "enabled", enabled},
+		{"name", "name", f.name}, {"port", "dst_port", f.port}, {"to", "fwd", f.to}, {"to-port", "fwd_port", f.target},
+		{"protocol", "proto", f.protocol}, {"source", "src", f.source}, {"interface", "pfwd_interface", f.wan}, {"log", "log", f.log}, {"enabled", "enabled", f.enabled},
 	} {
-		if !create && !seen[field.flag] {
+		if !create && !seen[field.flag] && !(op.action == "apply" && required(field.flag)) {
 			continue
 		}
 		if s, ok := field.value.(string); ok && !validField(field.flag, s) {
@@ -113,7 +170,7 @@ func parseForward(args []string, w io.Writer) (forwardOp, error) {
 		}
 		op.changes[field.key], _ = json.Marshal(field.value)
 	}
-	if len(op.changes) == 0 {
+	if op.action == "update" && len(op.changes) == 0 {
 		return op, errors.New("update requires at least one change")
 	}
 	return op, nil

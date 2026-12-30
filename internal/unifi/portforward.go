@@ -12,6 +12,11 @@ type Rule map[string]json.RawMessage
 
 type PortForwards struct{ *Client }
 
+var ErrNotFound = errors.New("rule not found")
+var ErrConflict = errors.New("ambiguous rule name")
+
+func ValidID(id string) bool { return identifier.MatchString(id) }
+
 const forwards = "/rest/portforward"
 
 func (c PortForwards) List(ctx context.Context) ([]Rule, error) {
@@ -40,7 +45,7 @@ func (c PortForwards) Get(ctx context.Context, id string) (Rule, error) {
 			return r, nil
 		}
 	}
-	return nil, fmt.Errorf("port forwarding rule %q not found", id)
+	return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
 }
 
 func (c PortForwards) Create(ctx context.Context, rule Rule) (json.RawMessage, error) {
@@ -51,6 +56,14 @@ func (c PortForwards) Update(ctx context.Context, id string, changes Rule) (json
 	rule, err := c.Get(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	return c.Replace(ctx, id, rule, changes)
+}
+
+// Replace merges changes into the snapshot used to compute an apply plan.
+func (c PortForwards) Replace(ctx context.Context, id string, rule, changes Rule) (json.RawMessage, error) {
+	if !ValidID(id) || rule == nil {
+		return nil, errors.New("invalid rule")
 	}
 	for k, v := range changes {
 		rule[k] = v
